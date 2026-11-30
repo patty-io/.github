@@ -1,0 +1,116 @@
+apiVersion: kargo.akuity.io/v1alpha1
+kind: ClusterPromotionTask
+metadata:
+  name: patty-publish-image
+  annotations:
+    kargo.akuity.io/description: >-
+      Shared publish mechanics, the counterpart of patty-build-image. Starts the
+      repo's publish workflow for the image in the target Freight, links the
+      GitHub run on the Freight, and waits until the run succeeds or fails.
+      Publishing is the thing a human promote authorises; this task ships the
+      Freight it is handed and never decides which Freight that is.
+spec:
+  # A stage sets the required vars. The publish workflow must accept `sha`,
+  # `digest`, `version` and `stage` inputs on workflow_dispatch (the publish
+  # workflow contract, patty-infra docs/plans/2026-11-30-japan-publish-path.md).
+  vars:
+    - name: repo          # e.g. patty-io/mirr-code
+    - name: workflow      # workflow file name, e.g. publish-mirr-release.yml
+    - name: branch        # ref the workflow runs on (the repo's build branch)
+    - name: repoURL       # git URL the source Warehouse watches
+    - name: imageRepo     # the image Freight carries, e.g. registry.patty.io/mirr-code-app/mirr-release
+    - name: stage         # dev | prod: the destination being published
+    # Optional overrides, empty by default: `dev` passes neither and publishes
+    # exactly what its Freight carries. `prod` passes both from the release
+    # build's artifact outputs (release-mirr-carrier), because the Warehouse
+    # matches only `^sha-` tags, so the stable vX.Y.Z image never becomes a
+    # Freight and its version annotation is unreachable through imageFrom().
+    # Pass both or neither: a version alone would publish the Freight's own
+    # digest under a stable name.
+    # The empty default must be written `${{ '' }}`: a bare `value: ""` reads as
+    # "no default", and Kargo then rejects a Stage that omits the var with
+    # "missing value for variable".
+    - name: version
+      value: ${{ '' }}
+    - name: digest
+      value: ${{ '' }}
+  steps:
+    # Token: the same secret patty-build-image uses — a 1-hour patty-garm
+    # installation token in kargo-shared-resources, re-read by External Secrets
+    # every 5 min (patty-infra contabo-europe/kargo/build-token.yaml). A second
+    # token would buy nothing and add another credential to rotate: the same
+    # installation already dispatches this repo's workflows.
+    # The version comes from the image's own OCI annotation, never parsed out of
+    # the tag: a carrier is tagged sha-<8>, which carries no version at all. A
+    # non-empty override wins; the test is emptiness, not `??`, because an unset
+    # var arrives as the default `''` and `??` only falls back on nil.
+    # return_run_details makes GitHub answer 200 with the run id instead of 204.
+    - uses: http
+      as: dispatch
+      retry:
+        timeout: 5m
+      config:
+        method: POST
+        url: https://api.github.com/repos/${{ vars.repo }}/actions/workflows/${{ vars.workflow }}/dispatches
+        headers:
+          - name: Authorization
+            value: Bearer ${{ sharedSecret('github-build-dispatch').token }}
+          - name: Accept
+            value: application/vnd.github+json
+          - name: X-GitHub-Api-Version
+            value: "2022-11-28"
+          - name: Content-Type
+            value: application/json
+        body: |
+          ${{ quote({
+            "ref": vars.branch,
+            "inputs": {
+              "sha": commitFrom(vars.repoURL).ID,
+              "digest": vars.digest != '' ? vars.digest : imageFrom(vars.imageRepo).Digest,
+              "version": vars.version != '' ? vars.version : imageFrom(vars.imageRepo).Annotations['org.opencontainers.image.version'],
+              "stage": vars.stage
+            },
+            "return_run_details": true
+          }) }}
+        successExpression: response.status == 200
+        # 4xx will not fix itself (workflow absent on that branch, an input the
+        # workflow does not declare, repo not in the token's list): fail now
+        # instead of retrying for 5 minutes.
+        failureExpression: response.status >= 400 && response.status < 500
+        errorExpression: "'GitHub refused the publish dispatch (' + string(response.status) + '): ' + string(response.body.message)"
+        outputs:
+          - name: runID
+            fromExpression: response.body.workflow_run_id
+          - name: runURL
+            fromExpression: response.body.html_url
+    - uses: set-metadata
+      as: link-run
+      config:
+        updates:
+          - kind: Freight
+            name: ${{ ctx.targetFreight.name }}
+            values:
+              publishRun: ${{ task.outputs.dispatch.runURL }}
+    - uses: http
+      as: wait
+      # 2026-11-30 (japan-publish-path): the queue is the build's queue — the
+      # same garm pool, shared with CI, capped at 10, 90 min on a bad night — but
+      # the job is shorter, so 120m covers worst queue plus 30m of publishing
+      # (local Harbor pull, R2 upload, public install smoke). True stalls are
+      # caught by GitHub job timeouts.
+      retry:
+        timeout: 120m
+      config:
+        method: GET
+        url: https://api.github.com/repos/${{ vars.repo }}/actions/runs/${{ task.outputs.dispatch.runID }}
+        headers:
+          - name: Authorization
+            value: Bearer ${{ sharedSecret('github-build-dispatch').token }}
+          - name: Accept
+            value: application/vnd.github+json
+          - name: X-GitHub-Api-Version
+            value: "2022-11-28"
+        pollInterval: 30s
+        successExpression: response.status == 200 && response.body.status == 'completed' && response.body.conclusion == 'success'
+        failureExpression: response.status == 200 && response.body.status == 'completed' && response.body.conclusion != 'success'
+        errorExpression: "'publish ' + string(response.body.conclusion) + ': ' + string(response.body.html_url)"
