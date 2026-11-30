@@ -17,8 +17,12 @@ spec:
     - name: repo          # e.g. patty-io/mirr-code
     - name: workflow      # workflow file name, e.g. publish-mirr-release.yml
     - name: branch        # ref the workflow runs on (the repo's build branch)
-    - name: repoURL       # git URL the source Warehouse watches
     - name: imageRepo     # the image Freight carries, e.g. registry.patty.io/mirr-code-app/mirr-release
+    # No repoURL var here, unlike patty-build-image: the commit comes from the
+    # image's own revision annotation, not commitFrom(). mirr-code's Warehouse
+    # subscribes to the carrier image only, so its Freights carry no `commits`
+    # at all and commitFrom() would error "no commit found" on the first
+    # promotion (freight bc50de51, checked 2026-11-30).
     - name: stage         # dev | prod: the destination being published
     # Optional overrides, empty by default: `dev` passes neither and publishes
     # exactly what its Freight carries. `prod` passes both from the release
@@ -65,7 +69,7 @@ spec:
           ${{ quote({
             "ref": vars.branch,
             "inputs": {
-              "sha": commitFrom(vars.repoURL).ID,
+              "sha": imageFrom(vars.imageRepo).Annotations['org.opencontainers.image.revision'],
               "digest": vars.digest != '' ? vars.digest : imageFrom(vars.imageRepo).Digest,
               "version": vars.version != '' ? vars.version : imageFrom(vars.imageRepo).Annotations['org.opencontainers.image.version'],
               "stage": vars.stage
